@@ -271,6 +271,56 @@ def init_db(retries: int = 30, delay: float = 2.0) -> None:
                     WHERE mac_address IS NOT NULL
                     ON CONFLICT (mac_address) DO NOTHING
                 """))
+                # device identity fix: MAC is the stable UID, not IP (DHCP can hand the
+                # same IP to a different physical device). Drop whatever unique index
+                # sits on ip_address, keep it as a plain lookup index, and make
+                # mac_address unique instead.
+                conn.execute(text("""
+                    DO $$
+                    DECLARE
+                        _idx RECORD;
+                    BEGIN
+                        FOR _idx IN
+                            SELECT indexname FROM pg_indexes
+                            WHERE tablename = 'devices'
+                              AND indexdef ILIKE '%UNIQUE%'
+                              AND indexdef ILIKE '%(ip_address)%'
+                        LOOP
+                            EXECUTE format('DROP INDEX IF EXISTS %I', _idx.indexname);
+                        END LOOP;
+                    END $$
+                """))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_devices_ip_address ON devices (ip_address)"
+                ))
+                # Resolve any pre-existing duplicate MACs before enforcing uniqueness:
+                # keep the most-recently-seen row's MAC, clear it on the others. Those
+                # rows survive as ordinary devices and can be merged via the Duplicates UI.
+                conn.execute(text("""
+                    UPDATE devices SET mac_address = NULL
+                    WHERE id IN (
+                        SELECT id FROM (
+                            SELECT id,
+                                   row_number() OVER (
+                                       PARTITION BY mac_address
+                                       ORDER BY last_seen DESC, id DESC
+                                   ) AS rn
+                            FROM devices
+                            WHERE mac_address IS NOT NULL
+                        ) ranked
+                        WHERE rn > 1
+                    )
+                """))
+                conn.execute(text("""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM pg_constraint WHERE conname = 'devices_mac_address_key'
+                        ) THEN
+                            ALTER TABLE devices ADD CONSTRAINT devices_mac_address_key UNIQUE (mac_address);
+                        END IF;
+                    END $$
+                """))
                 # seed default settings from env vars on first run
                 defaults = {
                     "scan_interval": os.environ.get("SCAN_INTERVAL", "300"),

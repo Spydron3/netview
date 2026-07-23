@@ -268,8 +268,7 @@ def _run_scan() -> None:
                 ip  = d["ip_address"]
                 existing = None
 
-                # MAC is the stable UID — look up by MAC first (limit(1) guards against
-                # rare duplicate MACs in DB since the column has no unique constraint)
+                # MAC is the stable UID (DB-enforced unique) — look up by MAC first
                 if mac:
                     existing = db.execute(
                         sa.select(Device).where(Device.mac_address == mac).limit(1)
@@ -679,7 +678,10 @@ def api_merge_devices(target_id: int, source_id: int):
         if not target.vendor and source.vendor:
             target.vendor = source.vendor
         if not target.mac_address and source.mac_address:
-            target.mac_address = source.mac_address
+            src_mac = source.mac_address
+            source.mac_address = None
+            db.flush()
+            target.mac_address = src_mac
         if target.first_seen and source.first_seen:
             target.first_seen = min(target.first_seen, source.first_seen)
         target.scan_count += source.scan_count
@@ -1458,6 +1460,12 @@ def api_update_switch(switch_id: int, body: SwitchCreate):
         dev = db.get(Device, switch_id)
         if not dev or not dev.is_switch:
             raise HTTPException(status_code=404, detail="Switch not found")
+        if mac:
+            conflict = db.execute(
+                sa.select(Device).where(Device.mac_address == mac, Device.id != switch_id)
+            ).scalar_one_or_none()
+            if conflict:
+                raise HTTPException(status_code=409, detail=f"MAC {mac} is already used by another device")
         dev.ip_address  = ip
         dev.mac_address = mac
         dev.name        = name
