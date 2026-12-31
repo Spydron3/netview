@@ -308,12 +308,27 @@ def _run_scan() -> None:
                     existing.last_seen = now
                     existing.scan_count += 1
                     existing.open_ports = d["open_ports"]
+                    old_mac = existing.mac_address
                     if mac:
                         existing.mac_address = mac
                         _upsert_device_mac(db, existing.id, mac, "wired")
                     if d["hostname"]:
                         existing.hostname = d["hostname"]
-                    if d["vendor"]:
+                    # nmap derives the vendor from the MAC it saw at this IP.
+                    # When a device temporarily holds another device's IP (or a
+                    # lease moves between devices), blindly adopting the scan
+                    # vendor stamps the wrong label onto the record — and if
+                    # nmap's OUI database doesn't know the real MAC, the wrong
+                    # value sticks forever. So: on a MAC change, adopt nmap's
+                    # vendor only when present and clear it otherwise, letting
+                    # the macvendors.com backfill (_fill_missing_vendors)
+                    # re-derive the correct one. With an unchanged MAC, never
+                    # clobber an existing vendor with an empty scan result.
+                    if mac and old_mac and mac != old_mac:
+                        existing.vendor = d["vendor"] or None
+                        if not d["vendor"]:
+                            existing.vendor_looked_up = False
+                    elif d["vendor"] and not existing.vendor:
                         existing.vendor = d["vendor"]
                 else:
                     new_dev = Device(
